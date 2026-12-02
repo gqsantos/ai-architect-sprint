@@ -1,0 +1,63 @@
+table_name,field_name,data_type,required,primary_key,foreign_key,allowed_values_or_range,calculation_or_description
+cloudnova_invoices,invoice_id,VARCHAR,yes,yes,,,Regex ^INV-[0-9]+$
+cloudnova_invoices,account_id,VARCHAR,yes,,,,"Regex ^ACC-[0-9]+$"
+cloudnova_invoices,account_name,VARCHAR,yes,,,,Trim whitespace and control characters
+cloudnova_invoices,contact_email,VARCHAR,no,,,,Lowercase optional PII
+cloudnova_invoices,region,VARCHAR,yes,,,APAC|EMEA|LATAM|NA,Canonical region code
+cloudnova_invoices,industry,VARCHAR,no,,,Education|Energy|Fintech|Gaming|Healthcare|Logistics|Manufacturing|Media|Retail|Travel,
+cloudnova_invoices,plan,VARCHAR,yes,,,STARTER|PROFESSIONAL|ENTERPRISE,
+cloudnova_invoices,billing_cycle,VARCHAR,yes,,,MONTHLY|ANNUAL,
+cloudnova_invoices,seats,INTEGER,yes,,,>0,
+cloudnova_invoices,currency,VARCHAR,yes,,,USD|EUR|GBP,
+cloudnova_invoices,amount,DECIMAL(16,2),yes,,,source decimal,Strip symbols separators and currency suffix
+cloudnova_invoices,discount_pct,DECIMAL(5,2),yes,,,0-100,
+cloudnova_invoices,status,VARCHAR,yes,,,PAID|PENDING|FAILED|LOST,
+cloudnova_invoices,payment_method,VARCHAR,no,,,CREDIT_CARD|ACH|WIRE|INVOICE,
+cloudnova_invoices,signup_date,DATE,yes,,,,"Parse supported formats; YYYY-MM-DD"
+cloudnova_invoices,invoice_date,DATE,yes,,,,Parse supported formats; >= signup_date
+cloudnova_invoices,churned,BOOLEAN,yes,,,,
+cloudnova_invoices,csat_score,INTEGER,no,,,1-5,
+cloudnova_invoices,support_tickets,INTEGER,yes,,,>=0,
+invoice_clean,invoice_id,VARCHAR,yes,yes,,,Unique invoice grain
+invoice_clean,account_id,VARCHAR,yes,,dim_account.account_id,,,
+invoice_clean,region_code,VARCHAR,yes,,,APAC|EMEA|LATAM|NA,
+invoice_clean,plan_code,VARCHAR,yes,,,STARTER|PROFESSIONAL|ENTERPRISE,
+invoice_clean,billing_cycle_code,VARCHAR,yes,,,MONTHLY|ANNUAL,
+invoice_clean,status_code,VARCHAR,yes,,,PAID|PENDING|FAILED|LOST,
+invoice_clean,revenue_class,VARCHAR,yes,,,REALIZED|UNREALIZED|LOST,
+invoice_clean,amount,DECIMAL(16,2),yes,,,source amount,
+invoice_clean,discount_pct,DECIMAL(5,2),yes,,,0-100,
+invoice_clean,fx_rate_to_usd,DECIMAL(16,8),yes,,,>0,Configured dated exchange rate
+invoice_clean,amount_usd,DECIMAL(16,2),yes,,,,"amount * (1-discount_pct/100) * fx rate"
+invoice_clean,mrr_usd,DECIMAL(16,2),yes,,,,"Monthly: amount_usd; annual: amount_usd/12"
+fact_invoice,invoice_id,VARCHAR,yes,yes,,,Invoice grain
+fact_invoice,account_key,BIGINT,yes,,dim_account.account_key,,
+fact_invoice,region_key,BIGINT,yes,,dim_region.region_key,,
+fact_invoice,plan_key,BIGINT,yes,,dim_plan.plan_key,,
+fact_invoice,status_key,BIGINT,yes,,dim_status.status_key,,
+fact_invoice,invoice_date_key,INTEGER,yes,,dim_calendar.date_key,,
+fact_invoice,amount_usd,DECIMAL(16,2),yes,,,signed USD,
+fact_invoice,mrr_usd,DECIMAL(16,2),yes,,,signed monthly amount,
+fact_invoice,lost_reason,VARCHAR,no,,,REFUNDED|VOID|CANCELLED|CHARGED_BACK,Populated only for lost-revenue invoices
+dim_account,account_key,BIGINT,yes,yes,,,
+dim_account,account_id,VARCHAR,yes,,,,
+dim_account,churned,BOOLEAN,yes,,,,
+dim_region,region_key,BIGINT,yes,yes,,,
+dim_region,region_code,VARCHAR,yes,,,APAC|EMEA|LATAM|NA,
+dim_status,status_key,BIGINT,yes,yes,,,
+dim_status,status_code,VARCHAR,yes,,,PAID|PENDING|FAILED|LOST,
+dim_status,revenue_class,VARCHAR,yes,,,REALIZED|UNREALIZED|LOST,
+dim_plan,plan_key,BIGINT,yes,yes,,,
+dim_plan,plan_code,VARCHAR,yes,,,STARTER|PROFESSIONAL|ENTERPRISE,
+dim_calendar,date_key,INTEGER,yes,yes,,,YYYYMMDD
+dim_calendar,calendar_date,DATE,yes,,,,
+dim_calendar,year,INTEGER,yes,,,,
+dim_calendar,month,INTEGER,yes,,,1-12,
+dim_calendar,quarter,INTEGER,yes,,,1-4,
+quarantine,quarantine_id,UUID,yes,primary,,,
+quarantine,run_id,UUID,yes,,,,
+quarantine,source_row_number,INTEGER,yes,,,,
+quarantine,original_row,JSON,yes,,,,
+quarantine,failure_reason,VARCHAR,yes,,,exact_duplicate|validation_error|grain_conflict,
+quarantine,failure_detail,VARCHAR,no,,,,
+quarantine,ingested_at,TIMESTAMP,yes,,,,

@@ -1,420 +1,906 @@
+from __future__ import annotations
+
+import csv
+import hashlib
 import json
 import os
+import unicodedata
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any
+from uuid import uuid4
 
 import duckdb
 import pandas as pd
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 if __package__:
-	from .models import EmployeeRecord, PTORecord, QuarantinedRecord
+	from .models import (
+		CleanInvoice,
+		normalize_billing_cycle,
+		normalize_boolean,
+		normalize_currency,
+		normalize_industry,
+		normalize_payment_method,
+		normalize_plan,
+		normalize_region,
+		normalize_status,
+		parse_currency_amount,
+		parse_date,
+		strip_whitespace_control,
+	)
 else:
-	from models import EmployeeRecord, PTORecord, QuarantinedRecord
+	from models import (
+		CleanInvoice,
+		normalize_billing_cycle,
+		normalize_boolean,
+		normalize_currency,
+		normalize_industry,
+		normalize_payment_method,
+		normalize_plan,
+		normalize_region,
+		normalize_status,
+		parse_currency_amount,
+		parse_date,
+		strip_whitespace_control,
+	)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "exercise.duckdb"
+DEFAULT_CSV_PATH = PROJECT_ROOT / "data" / "raw" / "cloudnova_invoices.csv"
+DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "cloudnova.duckdb"
 OUTPUT_DIRECTORY = PROJECT_ROOT / "data" / "output"
+PIPELINE_VERSION = "1.0.0"
 
-EMPLOYEE_COLUMNS = (
-	"id",
-	"first_name",
-	"last_name",
-	"email",
-	"phone",
-	"birthdate",
-	"street_address",
-	"city",
-	"province",
-	"postal_code",
-)
-PTO_COLUMNS = (
-	"employee_id",
-	"pto_type",
-	"start_date",
-	"end_date",
+SOURCE_COLUMNS = (
+	"invoice_id",
+	"account_id",
+	"account_name",
+	"contact_email",
+	"region",
+	"industry",
+	"plan",
+	"billing_cycle",
+	"seats",
+	"currency",
+	"amount",
+	"discount_pct",
 	"status",
-	"approver_id",
+	"payment_method",
+	"signup_date",
+	"invoice_date",
+	"churned",
+	"csat_score",
+	"support_tickets",
 )
 
-MODEL = TypeVar("MODEL", bound=BaseModel)
+CANONICAL_FIELDS = (
+	"invoice_id",
+	"account_id",
+	"account_name",
+	"contact_email",
+	"region_code",
+	"industry",
+	"plan_code",
+	"billing_cycle_code",
+	"seats",
+	"currency_code",
+	"amount",
+	"discount_pct",
+	"status_code",
+	"payment_method_code",
+	"signup_date",
+	"invoice_date",
+	"churned",
+	"csat_score",
+	"support_tickets",
+)
 
 
-def _database_path() -> Path:
-	configured_path = os.environ.get("DUCKDB_PATH")
-	if configured_path:
-		return Path(configured_path).expanduser()
-	return DEFAULT_DATABASE_PATH
+class ReconciliationError(RuntimeError):
+	pass
 
 
-def _is_missing(value: Any) -> bool:
-	if value is None:
-		return True
-	return bool(pd.isna(value))
+def utc_now() -> datetime:
+	return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def _raw_value(value: Any) -> Any:
-	if _is_missing(value):
-		return None
-	if isinstance(value, pd.Timestamp):
-		return value.isoformat()
-	if hasattr(value, "item"):
-		return value.item()
-	return value
+def csv_path() -> Path:
+	return Path(os.environ.get("INVOICES_CSV_PATH", DEFAULT_CSV_PATH)).expanduser()
 
 
-def _clean_text(value: Any, casing: str = "preserve") -> str | None:
-	if _is_missing(value):
-		return None
-	text = str(value).strip()
-	if casing == "lower":
-		return text.lower()
-	if casing == "upper":
-		return text.upper()
-	if casing == "title":
-		return text.title()
-	return text
+def database_path() -> Path:
+	return Path(os.environ.get("DUCKDB_PATH", DEFAULT_DATABASE_PATH)).expanduser()
 
 
-def _clean_positive_integer(value: Any) -> int | str | None:
-	text = _clean_text(value)
-	if text is None or text == "":
-		return text
-	try:
-		return int(text)
-	except ValueError:
-		return text
-
-
-def _clean_date(value: Any) -> date | None:
-	text = _clean_text(value)
-	if not text:
-		return None
-	parsed = pd.to_datetime(text, errors="coerce")
-	if pd.isna(parsed):
-		return None
-	return parsed.date()
-
-
-def _normalize_employee(row: dict[str, Any]) -> dict[str, Any]:
-	return {
-		"id": _clean_positive_integer(row["id"]),
-		"first_name": _clean_text(row["first_name"], "title"),
-		"last_name": _clean_text(row["last_name"], "title"),
-		"email": _clean_text(row["email"], "lower"),
-		"phone": _clean_text(row["phone"]),
-		"birthdate": _clean_date(row["birthdate"]),
-		"street_address": _clean_text(row["street_address"], "title"),
-		"city": _clean_text(row["city"], "title"),
-		"province": _clean_text(row["province"], "upper"),
-		"postal_code": _clean_text(row["postal_code"], "upper"),
+def load_fx_rates() -> dict[str, Decimal]:
+	raw_rates = {
+		"USD": os.environ.get("FX_USD", "1.0"),
+		"EUR": os.environ.get("FX_EUR", "1.10"),
+		"GBP": os.environ.get("FX_GBP", "1.25"),
 	}
+	rates: dict[str, Decimal] = {}
+	for currency, raw_rate in raw_rates.items():
+		try:
+			rate = Decimal(raw_rate.strip())
+		except (InvalidOperation, AttributeError) as error:
+			raise RuntimeError(f"invalid configured FX rate for {currency}") from error
+		if not rate.is_finite() or rate <= 0:
+			raise RuntimeError(f"invalid configured FX rate for {currency}")
+		rates[currency] = rate
+	return rates
 
 
-def _normalize_pto(row: dict[str, Any]) -> dict[str, Any]:
-	return {
-		"employee_id": _clean_positive_integer(row["employee_id"]),
-		"pto_type": _clean_text(row["pto_type"], "title"),
-		"start_date": _clean_date(row["start_date"]),
-		"end_date": _clean_date(row["end_date"]),
-		"status": _clean_text(row["status"], "lower"),
-		"approver_id": _clean_positive_integer(row["approver_id"]),
-	}
-
-
-def _deduplicate(
-	dataframe: pd.DataFrame,
-	columns: tuple[str, ...],
-	normalizer: Callable[[dict[str, Any]], dict[str, Any]],
-	source_table: str,
-) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
-	rows = []
-	for raw_row in dataframe.to_dict(orient="records"):
-		original_row = {key: _raw_value(value) for key, value in raw_row.items()}
-		fingerprint = json.dumps(original_row, sort_keys=True, ensure_ascii=True, default=str)
-		rows.append(
-			{
-				**normalizer(original_row),
-				"_original_row": original_row,
-				"_raw_fingerprint": fingerprint,
-			}
-		)
-
-	normalized = pd.DataFrame(
-		rows,
-		columns=[*columns, "_original_row", "_raw_fingerprint"],
-		dtype=object,
+def fx_config_version(fx_rates: dict[str, Decimal]) -> str:
+	payload = "|".join(
+		f"{currency}={fx_rates[currency]}"
+		for currency in ("USD", "EUR", "GBP")
 	)
-	duplicate_mask = normalized.duplicated(subset=["_raw_fingerprint"], keep="first")
-	duplicate_quarantine = [
-		_quarantine_entry(
-			source_table,
-			row["_original_row"],
-			"exact duplicate row removed during deduplication",
+	return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+	digest = hashlib.sha256()
+	with path.open("rb") as source:
+		for chunk in iter(lambda: source.read(1024 * 1024), b""):
+			digest.update(chunk)
+	return digest.hexdigest()
+
+
+def normalized_source_row(raw_row: dict[str, str]) -> dict[str, Any]:
+	result: dict[str, Any] = {}
+	for column in SOURCE_COLUMNS:
+		result[column] = strip_whitespace_control(raw_row.get(column))
+
+	for key in ("invoice_id", "account_id", "region", "currency", "status"):
+		value = result[key]
+		result[key] = value.upper() if value is not None else None
+
+	if result["account_name"] is not None:
+		result["account_name"] = result["account_name"].strip()
+	if result["contact_email"] is not None:
+		result["contact_email"] = result["contact_email"].lower()
+	if result["industry"] is not None:
+		result["industry"] = result["industry"].title()
+
+	try:
+		result["plan"] = normalize_plan(result["plan"]).value
+	except (ValueError, Exception):
+		result["plan"] = normalize_upper_text(result["plan"])
+	try:
+		result["billing_cycle"] = normalize_billing_cycle(result["billing_cycle"]).value
+	except (ValueError, Exception):
+		result["billing_cycle"] = normalize_upper_text(result["billing_cycle"])
+	try:
+		result["currency"] = normalize_currency(result["currency"]).value
+	except (ValueError, Exception):
+		result["currency"] = normalize_upper_text(result["currency"])
+	try:
+		result["status"] = normalize_status(result["status"]).value
+	except (ValueError, Exception):
+		result["status"] = normalize_upper_text(result["status"])
+	try:
+		result["payment_method"] = (
+			normalize_payment_method(result["payment_method"]).value
+			if result["payment_method"] is not None
+			else None
 		)
-		for row in normalized.loc[duplicate_mask].to_dict(orient="records")
-	]
-	deduplicated = normalized.loc[~duplicate_mask].drop(columns="_raw_fingerprint")
-	return deduplicated.reset_index(drop=True), duplicate_quarantine
+	except (ValueError, Exception):
+		result["payment_method"] = normalize_upper_text(
+			result["payment_method"]
+		)
+
+	if result["seats"] is not None:
+		result["seats"] = result["seats"].strip()
+	if result["csat_score"] is not None:
+		result["csat_score"] = result["csat_score"].strip()
+	if result["support_tickets"] is not None:
+		result["support_tickets"] = result["support_tickets"].strip()
+
+	for key in ("amount", "discount_pct"):
+		try:
+			parsed = parse_currency_amount(result[key])
+			result[key] = format(parsed, "f")
+		except (ValueError, InvalidOperation, TypeError):
+			result[key] = normalize_upper_text(result[key])
+
+	for key in ("signup_date", "invoice_date"):
+		try:
+			result[key] = parse_date(result[key]).isoformat()
+		except (ValueError, TypeError):
+			result[key] = normalize_upper_text(result[key])
+
+	try:
+		result["churned"] = str(normalize_boolean(result["churned"])).lower()
+	except (ValueError, Exception):
+		result["churned"] = normalize_upper_text(result["churned"])
+
+	return result
 
 
-def _format_validation_error(error: ValidationError) -> str:
-	messages = []
+def normalize_upper_text(value: str | None) -> str | None:
+	return value.upper() if value is not None else None
+
+
+def format_validation_error(error: ValidationError) -> str:
+	parts = []
 	for item in error.errors():
 		location = ".".join(str(part) for part in item["loc"]) or "record"
-		messages.append(f"{location}: {item['msg']}")
-	return "; ".join(messages)
+		parts.append(f"{location}: {item['msg']}")
+	return "; ".join(parts)
 
 
-def _quarantine_entry(source_table: str, original_row: dict[str, Any], reason: str) -> dict[str, Any]:
-	quarantined = QuarantinedRecord(
-		original_row=original_row,
-		failure_reason=reason,
-	)
-	return {
-		"source_table": source_table,
-		"original_row": quarantined.original_row,
-		"failure_reason": quarantined.failure_reason,
+def model_input(raw_row: dict[str, str], fx_rates: dict[str, Decimal]) -> tuple[dict[str, Any], str | None]:
+	currency = strip_whitespace_control(raw_row.get("currency"))
+	currency_code = currency.upper() if currency is not None else None
+
+	def optional(key: str) -> str | None:
+		value = strip_whitespace_control(raw_row.get(key))
+		return value
+
+	model_row: dict[str, Any] = {
+		"invoice_id": raw_row.get("invoice_id"),
+		"account_id": raw_row.get("account_id"),
+		"account_name": raw_row.get("account_name"),
+		"contact_email": optional("contact_email"),
+		"region": raw_row.get("region"),
+		"industry": optional("industry"),
+		"plan": raw_row.get("plan"),
+		"billing_cycle": raw_row.get("billing_cycle"),
+		"seats": optional("seats"),
+		"currency": raw_row.get("currency"),
+		"amount": raw_row.get("amount"),
+		"discount_pct": raw_row.get("discount_pct"),
+		"status": raw_row.get("status"),
+		"payment_method": optional("payment_method"),
+		"signup_date": raw_row.get("signup_date"),
+		"invoice_date": raw_row.get("invoice_date"),
+		"churned": raw_row.get("churned"),
+		"csat_score": optional("csat_score"),
+		"support_tickets": optional("support_tickets"),
 	}
 
-
-def _validate_rows(
-	source_table: str,
-	deduplicated_rows: pd.DataFrame,
-	columns: tuple[str, ...],
-	model_type: type[MODEL],
-) -> tuple[list[tuple[MODEL, dict[str, Any]]], list[dict[str, Any]]]:
-	valid_rows: list[tuple[MODEL, dict[str, Any]]] = []
-	quarantined_rows = []
-	for cleaned_row in deduplicated_rows.to_dict(orient="records"):
-		original_row = cleaned_row.pop("_original_row")
-		model_input = {column: cleaned_row[column] for column in columns}
-		try:
-			valid_rows.append((model_type.model_validate(model_input), original_row))
-		except ValidationError as error:
-			quarantined_rows.append(
-				_quarantine_entry(source_table, original_row, _format_validation_error(error))
-			)
-	return valid_rows, quarantined_rows
+	if currency_code not in fx_rates:
+		return model_row, f"unsupported or missing FX currency: {currency_code or '<missing>'}"
+	model_row["fx_rate"] = fx_rates[currency_code]
+	return model_row, None
 
 
-def _enforce_grain(
-	valid_rows: list[tuple[MODEL, dict[str, Any]]],
-	key_function: Callable[[MODEL], tuple[Any, ...]],
-	source_table: str,
-	grain_description: str,
-) -> tuple[list[tuple[MODEL, dict[str, Any]]], list[dict[str, Any]]]:
-	rows_by_key: dict[tuple[Any, ...], list[tuple[MODEL, dict[str, Any]]]] = defaultdict(list)
-	for item in valid_rows:
-		rows_by_key[key_function(item[0])].append(item)
-
-	unique_rows = []
-	quarantined_rows = []
-	for same_key_rows in rows_by_key.values():
-		if len(same_key_rows) == 1:
-			unique_rows.extend(same_key_rows)
-			continue
-		for _, original_row in same_key_rows:
-			quarantined_rows.append(
-				_quarantine_entry(
-					source_table,
-					original_row,
-					f"conflicting records share the {grain_description} grain",
-				)
-			)
-	return unique_rows, quarantined_rows
-
-
-def _insert_models(
-	connection: duckdb.DuckDBPyConnection,
-	table_name: str,
-	columns: tuple[str, ...],
-	rows: list[tuple[BaseModel, dict[str, Any]]],
-) -> None:
-	if not rows:
-		return
-	placeholders = ", ".join("?" for _ in columns)
-	column_names = ", ".join(columns)
-	values = [tuple(getattr(model, column) for column in columns) for model, _ in rows]
-	connection.executemany(
-		f"INSERT INTO {table_name} ({column_names}) VALUES ({placeholders})",
-		values,
+def canonical_grain_key(invoice: CleanInvoice) -> tuple[Any, ...]:
+	industry = invoice.industry.value if invoice.industry is not None else None
+	payment = (
+		invoice.payment_method_code.value
+		if invoice.payment_method_code is not None
+		else None
+	)
+	return (
+		invoice.invoice_id,
+		invoice.account_id,
+		invoice.account_name,
+		invoice.contact_email,
+		invoice.region_code.value,
+		industry,
+		invoice.plan_code.value,
+		invoice.billing_cycle_code.value,
+		invoice.seats,
+		invoice.currency_code.value,
+		invoice.amount,
+		invoice.discount_pct,
+		invoice.status_code.value,
+		payment,
+		invoice.signup_date,
+		invoice.invoice_date,
+		invoice.churned,
+		invoice.csat_score,
+		invoice.support_tickets,
 	)
 
 
-def _create_modeled_tables(connection: duckdb.DuckDBPyConnection) -> None:
+def quarantine_entry(
+	run_id: str,
+	ingested_at: datetime,
+	source_row_number: int,
+	original_row: dict[str, str],
+	failure_reason: str,
+	failure_detail: str,
+) -> tuple[Any, ...]:
+	return (
+		"cloudnova_invoices",
+		source_row_number,
+		json.dumps(original_row, ensure_ascii=False),
+		failure_reason,
+		failure_detail,
+		ingested_at,
+		run_id,
+	)
+
+
+def create_tables(connection: duckdb.DuckDBPyConnection) -> None:
 	connection.execute(
 		"""
-		CREATE OR REPLACE TABLE EMPLOYEE_CLEAN (
-			id INTEGER NOT NULL,
-			first_name VARCHAR NOT NULL,
-			last_name VARCHAR NOT NULL,
-			email VARCHAR NOT NULL,
-			phone VARCHAR NOT NULL,
-			birthdate DATE NOT NULL,
-			street_address VARCHAR NOT NULL,
-			city VARCHAR NOT NULL,
-			province VARCHAR NOT NULL,
-			postal_code VARCHAR NOT NULL,
-			PRIMARY KEY (id)
+		CREATE TABLE IF NOT EXISTS pipeline_runs (
+			run_id VARCHAR PRIMARY KEY,
+			source_file_hash VARCHAR NOT NULL,
+			pipeline_version VARCHAR NOT NULL,
+			fx_config_version VARCHAR NOT NULL,
+			started_at TIMESTAMP NOT NULL,
+			completed_at TIMESTAMP
 		)
 		"""
 	)
+	connection.execute("DROP TABLE IF EXISTS quarantine")
+	connection.execute("DROP TABLE IF EXISTS realized_revenue")
+	connection.execute("DROP TABLE IF EXISTS unrealized_revenue")
+	connection.execute("DROP TABLE IF EXISTS lost_revenue")
+	connection.execute("DROP TABLE IF EXISTS fact_invoice")
+	connection.execute("DROP TABLE IF EXISTS dim_account")
+	connection.execute("DROP TABLE IF EXISTS dim_calendar")
+	connection.execute("DROP TABLE IF EXISTS dim_plan")
+	connection.execute("DROP TABLE IF EXISTS dim_status")
+	connection.execute("DROP TABLE IF EXISTS dim_region")
+
 	connection.execute(
 		"""
-		CREATE OR REPLACE TABLE PTO_CLEAN (
-			employee_id INTEGER NOT NULL,
-			pto_type VARCHAR NOT NULL,
-			start_date DATE NOT NULL,
-			end_date DATE NOT NULL,
-			status VARCHAR NOT NULL,
-			approver_id INTEGER NOT NULL,
-			UNIQUE (employee_id, pto_type, start_date, end_date)
-		)
-		"""
-	)
-	connection.execute(
-		"""
-		CREATE OR REPLACE TABLE quarantine (
+		CREATE TABLE quarantine (
 			source_table VARCHAR NOT NULL,
+			source_row_number INTEGER NOT NULL,
 			original_row JSON NOT NULL,
-			failure_reason VARCHAR NOT NULL
+			failure_reason VARCHAR NOT NULL,
+			failure_detail VARCHAR NOT NULL,
+			ingested_at TIMESTAMP NOT NULL,
+			run_id VARCHAR NOT NULL
 		)
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE dim_region (
+			region_key INTEGER PRIMARY KEY,
+			region_code VARCHAR NOT NULL UNIQUE,
+			region_name VARCHAR NOT NULL
+		)
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE dim_status (
+			status_key INTEGER PRIMARY KEY,
+			status_code VARCHAR NOT NULL,
+			revenue_class VARCHAR NOT NULL
+		)
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE dim_plan (
+			plan_key INTEGER PRIMARY KEY,
+			plan_code VARCHAR NOT NULL UNIQUE,
+			plan_name VARCHAR NOT NULL
+		)
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE dim_calendar (
+			date_key INTEGER PRIMARY KEY,
+			calendar_date DATE NOT NULL UNIQUE,
+			year INTEGER NOT NULL,
+			month INTEGER NOT NULL,
+			month_name VARCHAR NOT NULL,
+			quarter INTEGER NOT NULL,
+			gregorian_quarter VARCHAR NOT NULL
+		)
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE dim_account (
+			account_key INTEGER PRIMARY KEY,
+			account_id VARCHAR NOT NULL UNIQUE,
+			account_name VARCHAR NOT NULL,
+			signup_date DATE NOT NULL,
+			region_code VARCHAR NOT NULL,
+			plan_code VARCHAR NOT NULL,
+			churned BOOLEAN NOT NULL,
+			csat_score INTEGER
+		)
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE fact_invoice (
+			invoice_id VARCHAR PRIMARY KEY,
+			account_key INTEGER NOT NULL,
+			region_key INTEGER NOT NULL,
+			status_key INTEGER NOT NULL,
+			plan_key INTEGER NOT NULL,
+			invoice_date_key INTEGER NOT NULL,
+			invoice_calendar_date DATE NOT NULL,
+			account_id VARCHAR NOT NULL,
+			region_code VARCHAR NOT NULL,
+			plan_code VARCHAR NOT NULL,
+			status_code VARCHAR NOT NULL,
+			revenue_class VARCHAR NOT NULL,
+			currency_code VARCHAR NOT NULL,
+			amount DECIMAL(16,2) NOT NULL,
+			discount_pct DECIMAL(5,2) NOT NULL,
+			fx_rate DECIMAL(16,8) NOT NULL,
+			amount_usd DECIMAL(16,2) NOT NULL,
+			mrr_usd DECIMAL(16,2) NOT NULL,
+			lost_reason VARCHAR,
+			csat_score INTEGER
+		)
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE realized_revenue AS
+		SELECT * FROM fact_invoice WHERE 1 = 0
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE unrealized_revenue AS
+		SELECT * FROM fact_invoice WHERE 1 = 0
+		"""
+	)
+	connection.execute(
+		"""
+		CREATE TABLE lost_revenue AS
+		SELECT * FROM fact_invoice WHERE 1 = 0
 		"""
 	)
 
 
-def _write_quarantine(
-	connection: duckdb.DuckDBPyConnection,
-	quarantined_rows: list[dict[str, Any]],
-) -> None:
-	if not quarantined_rows:
-		return
-	connection.executemany(
-		"INSERT INTO quarantine VALUES (?, CAST(? AS JSON), ?)",
-		[
+def account_dimension_rows(invoices: list[CleanInvoice]) -> list[tuple[Any, ...]]:
+	by_account: dict[str, list[CleanInvoice]] = defaultdict(list)
+	for invoice in invoices:
+		by_account[invoice.account_id].append(invoice)
+
+	rows: list[tuple[Any, ...]] = []
+	for account_number, (account_id, candidates) in enumerate(
+		sorted(by_account.items()),
+		start=1,
+	):
+		latest = max(
+			candidates,
+			key=lambda item: (item.invoice_date, item.invoice_id),
+		)
+		churned = any(item.churned for item in candidates)
+		rows.append(
 			(
-				row["source_table"],
-				json.dumps(row["original_row"], ensure_ascii=True, default=str),
-				row["failure_reason"],
+				account_number,
+				account_id,
+				latest.account_name,
+				min(item.signup_date for item in candidates),
+				latest.region_code.value,
+				latest.plan_code.value,
+				churned,
+				latest.csat_score,
 			)
-			for row in quarantined_rows
+		)
+	return rows
+
+
+def iter_calendar_dates(invoices: list[CleanInvoice]) -> list[date]:
+	current = date(2020, 1, 1)
+	end = date(2035, 12, 31)
+	if invoices:
+		signups = [invoice.signup_date for invoice in invoices]
+		invoice_dates = [invoice.invoice_date for invoice in invoices]
+		current = min(min(signups), date(2020, 1, 1))
+		end = max(max(invoice_dates), date(2035, 12, 31))
+	dates = []
+	while current <= end:
+		dates.append(current)
+		current += timedelta(days=1)
+	return dates
+
+
+def insert_dimensions_and_facts(
+	connection: duckdb.DuckDBPyConnection,
+	invoices: list[CleanInvoice],
+	fx_rates: dict[str, Decimal],
+) -> None:
+	region_names = {
+		"APAC": "Asia-Pacific",
+		"EMEA": "Europe, Middle East and Africa",
+		"LATAM": "Latin America",
+		"NA": "North America",
+	}
+	connection.executemany(
+		"INSERT INTO dim_region VALUES (?, ?, ?)",
+		[
+			(index, code, region_names[code])
+			for index, code in enumerate(("APAC", "EMEA", "LATAM", "NA"), start=1)
 		],
 	)
 
+	status_rows = [
+		(1, "PAID", "REALIZED"),
+		(2, "PENDING", "UNREALIZED"),
+		(3, "FAILED", "UNREALIZED"),
+		(4, "VOID", "LOST"),
+		(5, "CANCELLED", "LOST"),
+		(6, "REFUNDED", "LOST"),
+		(7, "CHARGED_BACK", "LOST"),
+	]
+	connection.executemany(
+		"INSERT INTO dim_status VALUES (?, ?, ?)",
+		status_rows,
+	)
 
-def _export_table(
-	connection: duckdb.DuckDBPyConnection,
-	table_name: str,
-	output_directory: Path,
-) -> int:
-	dataframe = connection.execute(f"SELECT * FROM {table_name}").df()
-	dataframe.to_csv(output_directory / f"{table_name}.csv", index=False)
-	dataframe.to_parquet(output_directory / f"{table_name}.parquet", index=False)
-	return len(dataframe)
+	plan_names = {
+		"STARTER": "Starter",
+		"PROFESSIONAL": "Professional",
+		"ENTERPRISE": "Enterprise",
+	}
+	connection.executemany(
+		"INSERT INTO dim_plan VALUES (?, ?, ?)",
+		[
+			(index, code, plan_names[code])
+			for index, code in enumerate(("STARTER", "PROFESSIONAL", "ENTERPRISE"), start=1)
+		],
+	)
+
+	month_names = (
+		"",
+		"January",
+		"February",
+		"March",
+		"April",
+		"May",
+		"June",
+		"July",
+		"August",
+		"September",
+		"October",
+		"November",
+		"December",
+	)
+	calendar_rows = []
+	for calendar_date in iter_calendar_dates(invoices):
+		quarter = ((calendar_date.month - 1) // 3) + 1
+		calendar_rows.append(
+			(
+				int(calendar_date.strftime("%Y%m%d")),
+				calendar_date,
+				calendar_date.year,
+				calendar_date.month,
+				month_names[calendar_date.month],
+				quarter,
+				f"Q{quarter}",
+			)
+		)
+	connection.executemany(
+		"INSERT INTO dim_calendar VALUES (?, ?, ?, ?, ?, ?, ?)",
+		calendar_rows,
+	)
+
+	account_rows = account_dimension_rows(invoices)
+	connection.executemany(
+		"INSERT INTO dim_account VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		account_rows,
+	)
+	account_keys = {
+		row[1]: row[0]
+		for row in account_rows
+	}
+	region_keys = {"APAC": 1, "EMEA": 2, "LATAM": 3, "NA": 4}
+	status_keys = {
+		"PAID": 1,
+		"PENDING": 2,
+		"FAILED": 3,
+		"VOID": 4,
+		"CANCELLED": 5,
+		"REFUNDED": 6,
+		"CHARGED_BACK": 7,
+	}
+	plan_keys = {"STARTER": 1, "PROFESSIONAL": 2, "ENTERPRISE": 3}
+
+	fact_rows = []
+	for invoice in invoices:
+		lost_reason = (
+			invoice.status_code.value
+			if invoice.status_code.value
+			in {
+				"VOID",
+				"CANCELLED",
+				"REFUNDED",
+				"CHARGED_BACK",
+			}
+			else None
+		)
+		fact_rows.append(
+			(
+				invoice.invoice_id,
+				account_keys[invoice.account_id],
+				region_keys[invoice.region_code.value],
+				status_keys[invoice.status_code.value],
+				plan_keys[invoice.plan_code.value],
+				int(invoice.invoice_date.strftime("%Y%m%d")),
+				invoice.invoice_date,
+				invoice.account_id,
+				invoice.region_code.value,
+				invoice.plan_code.value,
+				invoice.status_code.value,
+				invoice.revenue_class.value,
+				invoice.currency_code.value,
+				invoice.amount,
+				invoice.discount_pct,
+				invoice.fx_rate,
+				invoice.amount_usd,
+				invoice.mrr_usd,
+				lost_reason,
+				invoice.csat_score,
+			)
+		)
+	connection.executemany(
+		"""
+		INSERT INTO fact_invoice VALUES (
+			?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		)
+		""",
+		fact_rows,
+	)
+	connection.execute(
+		"""
+		INSERT INTO realized_revenue
+		SELECT * FROM fact_invoice WHERE status_code = 'PAID'
+		"""
+	)
+	connection.execute(
+		"""
+		INSERT INTO unrealized_revenue
+		SELECT * FROM fact_invoice
+		WHERE status_code IN ('PENDING', 'FAILED')
+		"""
+	)
+	connection.execute(
+		"""
+		INSERT INTO lost_revenue
+		SELECT * FROM fact_invoice
+		WHERE status_code IN ('VOID', 'CANCELLED', 'REFUNDED', 'CHARGED_BACK')
+		"""
+	)
+
+
+def export_quarantine_csv(connection: duckdb.DuckDBPyConnection) -> None:
+	OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+	rows = connection.execute(
+		"""
+		SELECT source_table, source_row_number, original_row,
+		       failure_reason, failure_detail, ingested_at, run_id
+		FROM quarantine
+		ORDER BY source_row_number, failure_reason, run_id
+		"""
+	).fetchall()
+	with (OUTPUT_DIRECTORY / "quarantine.csv").open(
+		"w",
+		encoding="utf-8",
+		newline="",
+	) as output:
+		writer = csv.writer(output)
+		writer.writerow(
+			[
+				"source_table",
+				"source_row_number",
+				"original_row",
+				"failure_reason",
+				"failure_detail",
+				"ingested_at",
+				"run_id",
+			]
+		)
+		for row in rows:
+			original_row = row[2]
+			if isinstance(original_row, dict):
+				original_row = json.dumps(original_row, ensure_ascii=False)
+			writer.writerow(
+				[
+					row[0],
+					row[1],
+					original_row,
+					row[3],
+					row[4],
+					row[5].isoformat() if isinstance(row[5], datetime) else row[5],
+					row[6],
+				]
+			)
 
 
 def main() -> None:
-	database_path = _database_path()
-	database_path.parent.mkdir(parents=True, exist_ok=True)
+	source_path = csv_path()
+	if not source_path.is_file():
+		raise FileNotFoundError(f"invoice CSV not found: {source_path}")
+
+	fx_rates = load_fx_rates()
+	run_id = str(uuid4())
+	started_at = utc_now()
+	source_hash = sha256_file(source_path)
+	fx_version = fx_config_version(fx_rates)
+
+	dataframe = pd.read_csv(
+		source_path,
+		dtype=str,
+		keep_default_na=False,
+		encoding="utf-8-sig",
+	)
+	missing_columns = [column for column in SOURCE_COLUMNS if column not in dataframe.columns]
+	if missing_columns:
+		raise RuntimeError(f"missing source columns: {', '.join(missing_columns)}")
+
+	raw_rows: list[tuple[int, dict[str, str]]] = []
+	for source_row_number, row in enumerate(
+		dataframe.to_dict(orient="records"),
+		start=1,
+	):
+		raw_row = {
+			column: str(row[column]) if row[column] != "" else ""
+			for column in SOURCE_COLUMNS
+		}
+		raw_rows.append((source_row_number, raw_row))
+
+	deduplicated: list[tuple[int, dict[str, str]]] = []
+	exact_duplicate_quarantine: list[tuple[Any, ...]] = []
+	seen_fingerprints: dict[str, tuple[int, dict[str, str]]] = {}
+	for source_row_number, raw_row in raw_rows:
+		normalized = normalized_source_row(raw_row)
+		fingerprint = json.dumps(normalized, sort_keys=True, ensure_ascii=False)
+		if fingerprint in seen_fingerprints:
+			exact_duplicate_quarantine.append(
+				quarantine_entry(
+					run_id,
+					started_at,
+					source_row_number,
+					raw_row,
+					"exact_duplicate",
+					"fully matched normalized source values",
+				)
+			)
+			continue
+		seen_fingerprints[fingerprint] = (source_row_number, raw_row)
+		deduplicated.append((source_row_number, raw_row))
+
+	validated: list[tuple[int, dict[str, str], CleanInvoice]] = []
+	validation_quarantine: list[tuple[Any, ...]] = []
+	for source_row_number, raw_row in deduplicated:
+		model_row, fx_error = model_input(raw_row, fx_rates)
+		if fx_error is not None:
+			validation_quarantine.append(
+				quarantine_entry(
+					run_id,
+					started_at,
+					source_row_number,
+					raw_row,
+					"validation_error",
+					fx_error,
+				)
+			)
+			continue
+		try:
+			invoice = CleanInvoice.model_validate(model_row)
+			validated.append((source_row_number, raw_row, invoice))
+		except ValidationError as error:
+			validation_quarantine.append(
+				quarantine_entry(
+					run_id,
+					started_at,
+					source_row_number,
+					raw_row,
+					"validation_error",
+					format_validation_error(error),
+				)
+			)
+
+	by_invoice: dict[str, list[tuple[int, dict[str, str], CleanInvoice]]] = defaultdict(list)
+	for item in validated:
+		by_invoice[item[2].invoice_id].append(item)
+
+	retained: list[CleanInvoice] = []
+	grain_conflict_quarantine: list[tuple[Any, ...]] = []
+	for invoice_id, candidates in sorted(by_invoice.items()):
+		first_key = canonical_grain_key(candidates[0][2])
+		if all(canonical_grain_key(item[2]) == first_key for item in candidates):
+			retained.append(candidates[0][2])
+			continue
+		for source_row_number, raw_row, _invoice in candidates:
+			grain_conflict_quarantine.append(
+				quarantine_entry(
+					run_id,
+					started_at,
+					source_row_number,
+					raw_row,
+					"grain_conflict",
+					f"conflicting valid rows share invoice_id {invoice_id}",
+				)
+			)
+
+	raw_count = len(raw_rows)
+	retained_count = len(retained)
+	exact_duplicate_count = len(exact_duplicate_quarantine)
+	validation_error_count = len(validation_quarantine)
+	grain_conflict_count = len(grain_conflict_quarantine)
+
+	reconciliation = (
+		raw_count
+		== retained_count
+		+ exact_duplicate_count
+		+ validation_error_count
+		+ grain_conflict_count
+	)
+	print(
+		"Reconciliation invariant: "
+		f"raw_rows={raw_count} == retained_clean_rows={retained_count} "
+		f"+ exact_duplicate_rows={exact_duplicate_count} "
+		f"+ validation_error_rows={validation_error_count} "
+		f"+ grain_conflict_rows={grain_conflict_count}"
+	)
+	if not reconciliation:
+		raise ReconciliationError(
+			"reconciliation failed: "
+			f"{raw_count} != {retained_count} + {exact_duplicate_count} "
+			f"+ {validation_error_count} + {grain_conflict_count}"
+		)
+
+	database = database_path()
+	database.parent.mkdir(parents=True, exist_ok=True)
 	OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
-
-	connection = duckdb.connect(str(database_path))
+	connection = duckdb.connect(str(database))
 	try:
-		employee_raw = connection.execute("SELECT * FROM employee").df()
-		pto_raw = connection.execute("SELECT * FROM pto").df()
-
-		employee_deduplicated, employee_duplicate_quarantined = _deduplicate(
-			employee_raw, EMPLOYEE_COLUMNS, _normalize_employee, "employee"
-		)
-		pto_deduplicated, pto_duplicate_quarantined = _deduplicate(
-			pto_raw, PTO_COLUMNS, _normalize_pto, "pto"
-		)
-
-		employee_validated, employee_quarantined = _validate_rows(
-			"employee", employee_deduplicated, EMPLOYEE_COLUMNS, EmployeeRecord
-		)
-		pto_validated, pto_quarantined = _validate_rows(
-			"pto", pto_deduplicated, PTO_COLUMNS, PTORecord
-		)
-
-		employee_valid, employee_grain_quarantine = _enforce_grain(
-			employee_validated,
-			lambda row: (row.id,),
-			"employee",
-			"one-row-per-employee",
-		)
-		pto_valid, pto_grain_quarantine = _enforce_grain(
-			pto_validated,
-			lambda row: (row.employee_id, row.pto_type, row.start_date, row.end_date),
-			"pto",
-			"one-row-per-PTO-request",
-		)
-		all_quarantined = (
-			employee_duplicate_quarantined
-			+ pto_duplicate_quarantined
-			+ employee_quarantined
-			+ pto_quarantined
-			+ employee_grain_quarantine
-			+ pto_grain_quarantine
-		)
-
 		connection.execute("BEGIN TRANSACTION")
 		try:
-			_create_modeled_tables(connection)
-			_insert_models(connection, "EMPLOYEE_CLEAN", EMPLOYEE_COLUMNS, employee_valid)
-			_insert_models(connection, "PTO_CLEAN", PTO_COLUMNS, pto_valid)
-			_write_quarantine(connection, all_quarantined)
+			create_tables(connection)
+			connection.execute(
+				"""
+				INSERT INTO pipeline_runs
+				VALUES (?, ?, ?, ?, ?, NULL)
+				""",
+				(
+					run_id,
+					source_hash,
+					PIPELINE_VERSION,
+					fx_version,
+					started_at,
+				),
+			)
+			all_quarantine = (
+				exact_duplicate_quarantine
+				+ validation_quarantine
+				+ grain_conflict_quarantine
+			)
+			connection.executemany(
+				"""
+				INSERT INTO quarantine (
+					source_table, source_row_number, original_row,
+					failure_reason, failure_detail, ingested_at, run_id
+				)
+				VALUES (?, ?, CAST(? AS JSON), ?, ?, ?, ?)
+				""",
+				all_quarantine,
+			)
+			insert_dimensions_and_facts(connection, retained, fx_rates)
+			completed_at = utc_now()
+			connection.execute(
+				"""
+				UPDATE pipeline_runs
+				SET completed_at = ?
+				WHERE run_id = ?
+				""",
+				[completed_at, run_id],
+			)
 			connection.execute("COMMIT")
 		except Exception:
 			connection.execute("ROLLBACK")
 			raise
 
-		employee_modeled_count = _export_table(connection, "EMPLOYEE_CLEAN", OUTPUT_DIRECTORY)
-		pto_modeled_count = _export_table(connection, "PTO_CLEAN", OUTPUT_DIRECTORY)
-		quarantine_dataframe = connection.execute(
-			"SELECT source_table, original_row, failure_reason FROM quarantine"
-		).df()
-		quarantine_dataframe.to_csv(OUTPUT_DIRECTORY / "quarantine.csv", index=False)
-
-		employee_quarantine_count = (
-			len(employee_duplicate_quarantined)
-			+ len(employee_quarantined)
-			+ len(employee_grain_quarantine)
-		)
-		pto_quarantine_count = (
-			len(pto_duplicate_quarantined)
-			+ len(pto_quarantined)
-			+ len(pto_grain_quarantine)
-		)
-		quarantine_table_count = connection.execute(
-			"SELECT COUNT(*) FROM quarantine"
-		).fetchone()[0]
-		print("Reconciliation report (raw -> deduplicated -> valid -> quarantined -> modeled)")
+		export_quarantine_csv(connection)
 		print(
-			f"employee: raw={len(employee_raw)} -> deduplicated={len(employee_deduplicated)} "
-			f"-> validation_valid={len(employee_validated)} "
-			f"-> EMPLOYEE_CLEAN={employee_modeled_count}; "
-			f"quarantined: duplicate={len(employee_duplicate_quarantined)}, "
-			f"validation={len(employee_quarantined)}, "
-			f"grain={len(employee_grain_quarantine)}, total={employee_quarantine_count}"
+			f"Modeled invoices: {retained_count}; "
+			f"quarantined rows: {len(all_quarantine)}"
 		)
-		print(
-			f"pto: raw={len(pto_raw)} -> deduplicated={len(pto_deduplicated)} "
-			f"-> validation_valid={len(pto_validated)} "
-			f"-> PTO_CLEAN={pto_modeled_count}; "
-			f"quarantined: duplicate={len(pto_duplicate_quarantined)}, "
-			f"validation={len(pto_quarantined)}, "
-			f"grain={len(pto_grain_quarantine)}, total={pto_quarantine_count}"
-		)
-		print(f"quarantine table/CSV rows: {quarantine_table_count}")
-		if len(employee_raw) != employee_modeled_count + employee_quarantine_count:
-			raise RuntimeError("employee reconciliation failed: modeled plus quarantine != raw")
-		if len(pto_raw) != pto_modeled_count + pto_quarantine_count:
-			raise RuntimeError("pto reconciliation failed: modeled plus quarantine != raw")
 	finally:
 		connection.close()
 

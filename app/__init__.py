@@ -1,0 +1,1 @@
+"""CloudNova command-line application."""
